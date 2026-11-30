@@ -478,6 +478,17 @@ namespace Project_check_URL.View
                 redirects.Level = CheckDetails.RedirectsLevel(p);
                 redirects.Details = CheckDetails.ForRedirects(p);
 
+                // Redirect tới IP nội bộ: hiển thị Danger và cập nhật kết luận NGAY,
+                // không chờ VirusTotal quét xong.
+                if (redirects.Level == "Danger")
+                {
+                    int open = p.Error != null ? p.Error.LastIndexOf('(') : -1;
+                    string ip = open >= 0 ? p.Error.Substring(open).Trim('(', ')', ' ') : p.FinalUrl;
+                    redirects.Finding = "Redirects to a local/private address (" + ip + ") - blocked";
+                    StatusText.Text = "Blocked: this link redirects to a local/private address (" + ip + ").";
+                    if (_lastItems != null) UpdateVerdict(_lastItems);
+                }
+
                 // Content-Type (заменяет прежнюю строку SSL)
                 if (p.ContentType == null)
                 {

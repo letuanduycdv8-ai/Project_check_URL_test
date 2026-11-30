@@ -267,7 +267,7 @@ namespace Project_check_URL.View
                 case "Brand impersonation":
                     return "Compares the domain with a list of well-known brands, using Unicode look-alike characters and one-character typos (typosquatting).";
                 case "Reputation":
-                    return "Shows the VirusTotal community reputation score and votes, how third-party services categorise this URL, and when VirusTotal first saw it. A clean reputation lowers risk but does not prove safety. The engine counts are in Blacklist.";
+                    return "Shows VirusTotal community reputation and votes, third-party URL categories, threat names, tags, the first-seen date, and the final URL reported by VirusTotal. Negative reputation, sufficient malicious votes, risky categories, and threat names can raise the risk level. Positive community data does not prove that a URL is safe. Antivirus engine counts are shown in Blacklist.";
                 case "Blacklist":
                     return "Counts the VirusTotal engines that flagged this URL as malicious or suspicious. Any malicious verdict is treated as a strong warning sign. A VirusTotal report less than 24 hours old is reused instead of starting a new scan.";
                 case "Redirects":

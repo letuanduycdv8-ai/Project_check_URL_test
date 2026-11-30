@@ -191,7 +191,7 @@ namespace Project_check_URL.View
             bool on = OnlineMode;
             OnlineToggle.Content = on ? "Online" : "Offline";
             OnlineCard.Opacity = on ? 1.0 : 0.45;
-            
+
         }
         private void OnlineToggle_Changed(object sender, RoutedEventArgs e)
         {
@@ -384,7 +384,21 @@ namespace Project_check_URL.View
 
                 if (myId != _checkId) return true;   // устаревший результат, отбрасываем
 
-                // Исходный JSON уже сохранён API_request в RAM: разбираем детально через VT_response
+                // Данные сообщества берём из уже полученного GET /urls/{id}.
+                // Дополнительные запросы к VirusTotal здесь не выполняются.
+                VtUrlInfo urlInfo = null;
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(r.UrlObjectJson))
+                        urlInfo = VtUrlInfo.Parse(r.UrlObjectJson);
+                }
+                catch (Exception urlInfoEx)
+                {
+                    System.Diagnostics.Debug.WriteLine("VT URL object parse error: " + urlInfoEx.Message);
+                    urlInfo = null;
+                }
+
+                // Исходный JSON анализа уже сохранён API_request в RAM.
                 VtReport report = null;
                 VtVerdict verdict = null;
                 try
@@ -411,12 +425,11 @@ namespace Project_check_URL.View
                     blacklist.Assessment = verdict.Assessment;
                     blacklist.Details = CheckDetails.ForBlacklist(report, verdict);
 
-                    // Reputation: если есть срабатывания движков или охват слишком низкий (verdict Unknown), не сообщаем Safe
-                    reputation.Finding = report.Harmless + " harmless, " + report.Undetected + " undetected";
-                    reputation.Level = (report.Malicious + report.Suspicious) > 0 || verdict.Level == "Unknown"
-                        ? "Warning" : "Safe";
-                    reputation.Assessment = verdict.Level == "Unknown" ? verdict.Assessment : null;
-                    reputation.Details = CheckDetails.ForReputation(report);
+                    ReputationEval reputationEval = ReputationEval.Evaluate(report, verdict, urlInfo);
+                    reputation.Finding = reputationEval.Finding;
+                    reputation.Level = reputationEval.Level;
+                    reputation.Assessment = reputationEval.Assessment;
+                    reputation.Details = reputationEval.Details;
                 }
                 else
                 {
@@ -427,9 +440,11 @@ namespace Project_check_URL.View
                     blacklist.Level = r.Malicious > 0 ? "Danger" : r.Suspicious > 0 ? "Warning" : "Safe";
                     blacklist.Details = CheckDetails.ForBlacklist(r);
 
-                    reputation.Finding = r.Harmless + " harmless, " + r.Undetected + " undetected";
-                    reputation.Level = (r.Malicious + r.Suspicious) > 0 ? "Warning" : "Safe";
-                    reputation.Details = CheckDetails.ForReputation(r);
+                    ReputationEval reputationEval = ReputationEval.Evaluate(r, urlInfo);
+                    reputation.Finding = reputationEval.Finding;
+                    reputation.Level = reputationEval.Level;
+                    reputation.Assessment = reputationEval.Assessment;
+                    reputation.Details = reputationEval.Details;
                 }
 
                 return true;

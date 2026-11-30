@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Web.Script.Serialization;
+using Project_check_URL.View;
 
 namespace Project_check_URL
 {
@@ -236,10 +237,21 @@ namespace Project_check_URL
     }
 
     // ------------------------------------------------------------------
-    // Информация из объекта URL VirusTotal (GET /urls/{id}):
-    // репутация сообщества, голоса, категории, первое обнаружение, число отправок...
-    // Все поля могут отсутствовать, поэтому читаем защитно.
+    // Данные сообщества из объекта URL VirusTotal (GET /urls/{id}).
+    // Сохраняем только поля, которые используются интерфейсом и оценкой риска.
     // ------------------------------------------------------------------
+    internal sealed class VtRiskSignal
+    {
+        public string Text { get; private set; }
+        public bool IsStrong { get; private set; }
+
+        public VtRiskSignal(string text, bool isStrong)
+        {
+            Text = text;
+            IsStrong = isStrong;
+        }
+    }
+
     internal class VtUrlInfo
     {
         public int? Reputation { get; set; }
@@ -250,12 +262,7 @@ namespace Project_check_URL
         public List<string> Tags { get; private set; }
         public List<string> ThreatNames { get; private set; }
         public DateTime? FirstSeenUtc { get; set; }
-        public DateTime? LastSubmissionUtc { get; set; }
-        public DateTime? LastAnalysisUtc { get; set; }
-        public int TimesSubmitted { get; set; }
-        public string Title { get; set; }
         public string LastFinalUrl { get; set; }
-        public int? LastHttpCode { get; set; }
 
         public VtUrlInfo()
         {
@@ -264,21 +271,31 @@ namespace Project_check_URL
             ThreatNames = new List<string>();
         }
 
-        private static readonly string[] RiskyWords =
-            { "phish", "malware", "malicious", "suspicious", "spam", "scam", "fraud", "newly registered", "newly observed" };
+        private static readonly string[] StrongRiskWords =
+            { "phish", "malware", "malicious", "suspicious", "spam", "scam", "fraud" };
 
-        private static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        private static readonly string[] WeakCategoryWords =
+            { "newly registered", "newly observed" };
+
+        private static readonly DateTime Epoch =
+            new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
         public static VtUrlInfo Parse(string json)
         {
+            if (string.IsNullOrWhiteSpace(json))
+                return null;
+
             var ser = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
             var root = ser.Deserialize<Dictionary<string, object>>(json);
             var attrs = Obj(Obj(root, "data"), "attributes");
-            var info = new VtUrlInfo();
-            if (attrs == null) return info;
+            if (attrs == null)
+                return null;
 
+            var info = new VtUrlInfo();
             long n;
-            if (Long(attrs, "reputation", out n)) info.Reputation = (int)n;
+
+            if (Long(attrs, "reputation", out n))
+                info.Reputation = (int)n;
 
             var votes = Obj(attrs, "total_votes");
             if (votes != null)
@@ -290,45 +307,83 @@ namespace Project_check_URL
 
             var cats = Obj(attrs, "categories");
             if (cats != null)
+            {
                 foreach (var kv in cats)
-                    if (kv.Value != null) info.Categories.Add(new KeyValuePair<string, string>(kv.Key, kv.Value.ToString()));
+                {
+                    if (kv.Value == null) continue;
 
-            info.Tags.AddRange(Strings(attrs, "tags"));
-            info.ThreatNames.AddRange(Strings(attrs, "threat_names"));
+                    string vendor = HtmlScan.Clean(kv.Key, 60);
+                    string label = HtmlScan.Clean(kv.Value.ToString(), 80);
+                    if (!string.IsNullOrWhiteSpace(vendor) && !string.IsNullOrWhiteSpace(label))
+                        info.Categories.Add(new KeyValuePair<string, string>(vendor, label));
+                }
+            }
 
+            info.Tags.AddRange(Strings(attrs, "tags", 80));
+            info.ThreatNames.AddRange(Strings(attrs, "threat_names", 80));
             info.FirstSeenUtc = Time(attrs, "first_submission_date");
-            info.LastSubmissionUtc = Time(attrs, "last_submission_date");
-            info.LastAnalysisUtc = Time(attrs, "last_analysis_date");
-            if (Long(attrs, "times_submitted", out n)) info.TimesSubmitted = (int)n;
-
-            info.Title = HtmlScan.Clean(Str(attrs, "title"), 200);
             info.LastFinalUrl = HtmlScan.Clean(Str(attrs, "last_final_url"), 300);
-            if (Long(attrs, "last_http_response_code", out n)) info.LastHttpCode = (int)n;
-            return info;
+
+            bool hasAnySupportedData =
+                info.Reputation.HasValue || info.HasVotes || info.Categories.Count > 0 ||
+                info.Tags.Count > 0 || info.ThreatNames.Count > 0 ||
+                info.FirstSeenUtc.HasValue || !string.IsNullOrWhiteSpace(info.LastFinalUrl);
+
+            return hasAnySupportedData ? info : null;
         }
 
-        // Тревожные признаки из данных сообщества / категорий. Пусто, если ничего нет.
-        public List<string> RiskReasons()
+        // Каждый сигнал имеет класс: сильный или слабый. Один источник категории
+        // создаёт не более одного сигнала, даже если его текст содержит несколько слов.
+        public List<VtRiskSignal> RiskSignals()
         {
-            var reasons = new List<string>();
+            var signals = new List<VtRiskSignal>();
 
             if (Reputation.HasValue && Reputation.Value < 0)
-                reasons.Add("The VirusTotal community reputation score is negative (" + Reputation.Value + ").");
+            {
+                signals.Add(new VtRiskSignal(
+                    "The VirusTotal community reputation score is negative (" + Reputation.Value + ").",
+                    false));
+            }
 
-            if (HasVotes && VotesMalicious > VotesHarmless)
-                reasons.Add("More community votes say malicious (" + VotesMalicious + ") than harmless (" + VotesHarmless + ").");
+            if (HasVotes && VotesMalicious >= 3 && VotesMalicious > VotesHarmless)
+            {
+                signals.Add(new VtRiskSignal(
+                    "More community votes say malicious (" + VotesMalicious +
+                    ") than harmless (" + VotesHarmless + "), with at least 3 malicious votes.",
+                    false));
+            }
 
-            List<string> risky = Categories
-                .Where(c => RiskyWords.Any(w => (c.Value ?? "").ToLowerInvariant().Contains(w)))
-                .Select(c => c.Key + ": " + HtmlScan.Clean(c.Value, 60))
-                .Take(3).ToList();
-            if (risky.Count > 0)
-                reasons.Add("Categorisation services label it as " + string.Join("; ", risky) + ".");
+            foreach (KeyValuePair<string, string> category in Categories)
+            {
+                string label = category.Value ?? string.Empty;
+                bool strong = StrongRiskWords.Any(w =>
+                    label.IndexOf(w, StringComparison.OrdinalIgnoreCase) >= 0);
+                bool weak = WeakCategoryWords.Any(w =>
+                    label.IndexOf(w, StringComparison.OrdinalIgnoreCase) >= 0);
+
+                if (strong)
+                {
+                    signals.Add(new VtRiskSignal(
+                        "Categorisation service " + category.Key + " labels it as " +
+                        HtmlScan.Clean(label, 80) + ".", true));
+                }
+                else if (weak)
+                {
+                    signals.Add(new VtRiskSignal(
+                        "Categorisation service " + category.Key + " reports " +
+                        HtmlScan.Clean(label, 80) + ".", false));
+                }
+            }
 
             if (ThreatNames.Count > 0)
-                reasons.Add("VirusTotal lists threat names: " + string.Join(", ", ThreatNames.Take(5).Select(x => HtmlScan.Clean(x, 60))) + ".");
+            {
+                signals.Add(new VtRiskSignal(
+                    "VirusTotal lists threat names: " +
+                    string.Join(", ", ThreatNames.Take(5).Select(x => HtmlScan.Clean(x, 80))) + ".",
+                    true));
+            }
 
-            return reasons;
+            return signals;
         }
 
         private static Dictionary<string, object> Obj(Dictionary<string, object> d, string k)
@@ -336,67 +391,174 @@ namespace Project_check_URL
             object v;
             return d != null && d.TryGetValue(k, out v) ? v as Dictionary<string, object> : null;
         }
+
         private static string Str(Dictionary<string, object> d, string k)
         {
             object v;
             return d != null && d.TryGetValue(k, out v) && v != null ? v.ToString() : null;
         }
+
         private static bool Long(Dictionary<string, object> d, string k, out long n)
         {
-            return long.TryParse(Str(d, k), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out n);
+            return long.TryParse(Str(d, k), System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture, out n);
         }
+
         private static DateTime? Time(Dictionary<string, object> d, string k)
         {
             long unix;
-            return Long(d, k, out unix) && unix > 0 ? (DateTime?)Epoch.AddSeconds(unix) : null;
+            return Long(d, k, out unix) && unix > 0
+                ? (DateTime?)Epoch.AddSeconds(unix)
+                : null;
         }
-        private static IEnumerable<string> Strings(Dictionary<string, object> d, string k)
+
+        private static IEnumerable<string> Strings(Dictionary<string, object> d, string k, int maxLength)
         {
             object v;
             var list = new List<string>();
-            if (d == null || !d.TryGetValue(k, out v) || !(v is System.Collections.IEnumerable) || v is string) return list;
+
+            if (d == null || !d.TryGetValue(k, out v) ||
+                !(v is System.Collections.IEnumerable) || v is string)
+                return list;
+
             foreach (object item in (System.Collections.IEnumerable)v)
-                if (item != null) list.Add(HtmlScan.Clean(item.ToString(), 80));
+            {
+                if (item == null) continue;
+
+                string clean = HtmlScan.Clean(item.ToString(), maxLength);
+                if (!string.IsNullOrWhiteSpace(clean))
+                    list.Add(clean);
+            }
+
             return list;
         }
     }
 
-    // Заключение карточки "Reputation" (собрано в одном месте для тестируемости; HomeView только присваивает в CheckItem)
+    // Заключение карточки "Reputation". Повышает уровень риска, но никогда
+    // не понижает уже установленный уровень из-за положительных данных сообщества.
     internal class ReputationEval
     {
         public string Finding { get; set; }
         public string Level { get; set; }
         public string Assessment { get; set; }
+        public List<DetailLine> Details { get; set; }
 
         public static ReputationEval Evaluate(VtReport r, VtVerdict v, VtUrlInfo u)
         {
+            if (r == null)
+                throw new ArgumentNullException("r");
+
+            var e = CreateBaseline(
+                r.Malicious, r.Suspicious, r.Harmless, r.Undetected,
+                v == null ? "Unknown" : v.Level,
+                v == null || v.Level != "Unknown" ? null : v.Assessment,
+                u);
+
+            e.Details = CheckDetails.ForReputation(r, u);
+            return e;
+        }
+
+        public static ReputationEval Evaluate(ScanResult r, VtUrlInfo u)
+        {
+            if (r == null)
+                throw new ArgumentNullException("r");
+
+            var e = CreateBaseline(
+                r.Malicious, r.Suspicious, r.Harmless, r.Undetected,
+                "Known",
+                null,
+                u);
+
+            e.Details = CheckDetails.ForReputation(r, u);
+            return e;
+        }
+
+        private static ReputationEval CreateBaseline(
+            int malicious, int suspicious, int harmless, int undetected,
+            string verdictLevel, string assessment, VtUrlInfo urlInfo)
+        {
             var e = new ReputationEval
             {
-                // старый расчёт сохранён: используется, когда данных сообщества ещё нет
-                Finding = r.Harmless + " harmless, " + r.Undetected + " undetected",
-                Level = (r.Malicious + r.Suspicious) > 0 || v.Level == "Unknown" ? "Warning" : "Safe",
-                Assessment = v.Level == "Unknown" ? v.Assessment : null
+                Finding = harmless + " harmless, " + undetected + " undetected",
+                Level = malicious + suspicious > 0 || verdictLevel == "Unknown"
+                    ? "Warning" : "Safe",
+                Assessment = assessment
             };
 
-            if (u == null) return e;
+            if (urlInfo == null)
+                return e;
 
-            // Раньше "Reputation" только считал движки; теперь показываются реальные баллы и голоса сообщества
-            if (u.Reputation.HasValue || u.HasVotes)
+            if (urlInfo.Reputation.HasValue || urlInfo.HasVotes)
             {
-                string score = u.Reputation.HasValue ? "Score " + u.Reputation.Value : "No score";
-                e.Finding = u.HasVotes
-                    ? score + "  ·  votes " + u.VotesHarmless + " harmless / " + u.VotesMalicious + " malicious"
-                    : score;
+                string score = urlInfo.Reputation.HasValue
+                    ? "Score " + urlInfo.Reputation.Value
+                    : null;
+
+                string votes = urlInfo.HasVotes
+                    ? "votes " + urlInfo.VotesHarmless + " harmless / " +
+                      urlInfo.VotesMalicious + " malicious"
+                    : null;
+
+                e.Finding = string.IsNullOrEmpty(score)
+                    ? votes
+                    : string.IsNullOrEmpty(votes) ? score : score + "  ·  " + votes;
             }
 
-            List<string> reasons = u.RiskReasons();
-            if (reasons.Count > 0)
+            // HomeView hiển thị Finding trong bảng kết quả, vì vậy thêm nhãn
+            // categories / threat names ngắn gọn để các tín hiệu chính không bị ẩn.
+            var homeSignals = new List<string>();
+            if (urlInfo.Categories.Count > 0)
             {
-                e.Level = "Warning";
-                string extra = string.Join(" ", reasons);
-                e.Assessment = string.IsNullOrEmpty(e.Assessment) ? extra : e.Assessment + " " + extra;
+                string categories = string.Join(", ", urlInfo.Categories
+                    .Take(2).Select(c => HtmlScan.Clean(c.Value, 50)));
+                if (!string.IsNullOrWhiteSpace(categories))
+                    homeSignals.Add("categories: " + categories);
             }
+
+            if (urlInfo.ThreatNames.Count > 0)
+            {
+                string threats = string.Join(", ", urlInfo.ThreatNames
+                    .Take(2).Select(t => HtmlScan.Clean(t, 50)));
+                if (!string.IsNullOrWhiteSpace(threats))
+                    homeSignals.Add("threats: " + threats);
+            }
+
+            if (homeSignals.Count > 0)
+                e.Finding += "  ·  " + string.Join("  ·  ", homeSignals);
+
+            if (e.Finding.Length > 180)
+                e.Finding = e.Finding.Substring(0, 177) + "...";
+
+            List<VtRiskSignal> signals = urlInfo.RiskSignals();
+            int strongCount = signals.Count(s => s.IsStrong);
+            int weakCount = signals.Count(s => !s.IsStrong);
+
+            if (strongCount >= 2 || (strongCount >= 1 && weakCount >= 1))
+                e.Level = "Danger";
+            else if (strongCount == 1 || weakCount >= 1)
+                e.Level = RaiseLevel(e.Level, "Warning");
+
+            if (signals.Count > 0)
+            {
+                string reasons = string.Join(" ", signals.Select(s => s.Text));
+                e.Assessment = AppendAssessment(e.Assessment, reasons);
+            }
+
             return e;
+        }
+
+        private static string RaiseLevel(string current, string requested)
+        {
+            if (current == "Danger") return current;
+            if (requested == "Danger") return requested;
+            if (current == "Warning") return current;
+            return requested;
+        }
+
+        private static string AppendAssessment(string current, string extra)
+        {
+            if (string.IsNullOrWhiteSpace(extra)) return current;
+            return string.IsNullOrWhiteSpace(current) ? extra : current + " " + extra;
         }
     }
 }

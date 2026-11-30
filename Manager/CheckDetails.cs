@@ -244,7 +244,13 @@ namespace Project_check_URL.View
 
         public static List<DetailLine> ForReputation(ScanResult r)
         {
+            return ForReputation(r, null);
+        }
+
+        public static List<DetailLine> ForReputation(ScanResult r, VtUrlInfo urlInfo)
+        {
             List<DetailLine> d = VtHeader(r);
+            AddUrlInfoDetails(d, urlInfo, r.ScannedUrl);
 
             if (r.Engines.Count == 0)
             {
@@ -359,7 +365,13 @@ namespace Project_check_URL.View
         // REPUTATION: движки harmless / undetected / прочие (timeout...)
         public static List<DetailLine> ForReputation(VtReport r)
         {
+            return ForReputation(r, null);
+        }
+
+        public static List<DetailLine> ForReputation(VtReport r, VtUrlInfo urlInfo)
+        {
             List<DetailLine> d = VtHeader(r);
+            AddUrlInfoDetails(d, urlInfo, r.Url);
 
             if (r.Engines.Count == 0)
             {
@@ -381,6 +393,76 @@ namespace Project_check_URL.View
             }
 
             return d;
+        }
+
+        // Данные сообщества выводятся до списка антивирусных движков.
+        // Все строки VirusTotal остаются обычным текстом и ограничиваются по длине.
+        private static void AddUrlInfoDetails(List<DetailLine> d, VtUrlInfo info, string inputUrl)
+        {
+            if (info == null)
+            {
+                d.Add(new DetailLine("Community data",
+                    "VirusTotal chưa có dữ liệu cộng đồng cho URL này"));
+                return;
+            }
+
+            if (info.Reputation.HasValue || info.HasVotes)
+            {
+                d.Add(Heading("Community"));
+                if (info.Reputation.HasValue)
+                    d.Add(new DetailLine("Reputation score", info.Reputation.Value.ToString()));
+
+                if (info.HasVotes)
+                    d.Add(new DetailLine("Community votes",
+                        info.VotesHarmless + " harmless / " + info.VotesMalicious + " malicious"));
+            }
+
+            if (info.Categories.Count > 0)
+            {
+                d.Add(Heading("Categories"));
+                foreach (KeyValuePair<string, string> category in info.Categories)
+                {
+                    string vendor = HtmlScan.Clean(category.Key, 60);
+                    string label = HtmlScan.Clean(category.Value, 80);
+                    if (!string.IsNullOrWhiteSpace(vendor) && !string.IsNullOrWhiteSpace(label))
+                        d.Add(new DetailLine(vendor, label));
+                }
+            }
+
+            if (info.ThreatNames.Count > 0)
+            {
+                string names = string.Join(", ", info.ThreatNames.Take(5)
+                    .Select(x => HtmlScan.Clean(x, 80)));
+                if (!string.IsNullOrWhiteSpace(names))
+                    d.Add(new DetailLine("Threat names", names));
+            }
+
+            if (info.Tags.Count > 0)
+            {
+                string tags = string.Join(", ", info.Tags.Take(10)
+                    .Select(x => HtmlScan.Clean(x, 80)));
+                if (!string.IsNullOrWhiteSpace(tags))
+                    d.Add(new DetailLine("Tags", tags));
+            }
+
+            if (info.FirstSeenUtc.HasValue)
+                d.Add(new DetailLine("First seen on VirusTotal", Utc(info.FirstSeenUtc.Value)));
+
+            if (!string.IsNullOrWhiteSpace(info.LastFinalUrl))
+            {
+                string finalUrl = HtmlScan.Clean(info.LastFinalUrl, 300);
+                d.Add(new DetailLine("Final URL (VirusTotal)", finalUrl));
+
+                Uri input;
+                Uri final;
+                if (Uri.TryCreate(inputUrl, UriKind.Absolute, out input) &&
+                    Uri.TryCreate(info.LastFinalUrl, UriKind.Absolute, out final) &&
+                    !string.Equals(input.Host, final.Host, StringComparison.OrdinalIgnoreCase))
+                {
+                    d.Add(new DetailLine("Final URL note",
+                        "The final URL host differs from the input URL host."));
+                }
+            }
         }
 
         private static bool IsOneOf(string value, params string[] options)

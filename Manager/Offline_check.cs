@@ -217,6 +217,38 @@ namespace Project_check_URL.View
             return findings;
         }
 
+        // ------------------------------------------------------------------
+        // Офлайн-проверка одного адреса из цепочки редиректов (без сети).
+        // Критерии те же, что и для введённой ссылки: Protocol, Domain и проверки домена.
+        // ------------------------------------------------------------------
+        public static List<CheckFinding> CheckUrl(Uri uri)
+        {
+            var result = new List<CheckFinding>();
+
+            bool https = uri.Scheme == Uri.UriSchemeHttps;
+            result.Add(new CheckFinding("Protocol",
+                https ? "HTTPS (encrypted)" : "HTTP (not encrypted)",
+                https ? "Safe" : "Warning"));
+
+            List<CheckFinding> homograph = CheckHomograph(uri);
+            result.Add(new CheckFinding("Domain", uri.Host, WorstLevel(homograph)));
+            result.AddRange(homograph);
+
+            return result;
+        }
+
+        // Худший уровень среди находок: "Danger" > "Warning" > "Safe"
+        public static string WorstLevel(IEnumerable<CheckFinding> findings)
+        {
+            string worst = "Safe";
+            foreach (CheckFinding f in findings)
+            {
+                if (f.Level == "Danger") return "Danger";
+                if (f.Level == "Warning") worst = "Warning";
+            }
+            return worst;
+        }
+
         private static CheckFinding CheckBrandLookalike(string[] decodedLabels)
         {
             string registrable = GetRegistrableDomain(decodedLabels);

@@ -355,7 +355,7 @@ namespace Project_check_URL.View
                 // что завершилось раньше — заполняется раньше, ошибка одного не уничтожает результат другого
                 ok = await Task.WhenAll(
                     FillVirusTotalAsync(input, myId, reputation, blacklist),
-                    FillHttpAsync(input, myId, scanCts.Token, redirects, contentType));
+                    FillHttpAsync(input, myId, scanCts.Token, redirects, contentType, items));
             }
             finally
             {
@@ -469,7 +469,8 @@ namespace Project_check_URL.View
 
         // HTTP-проверка (без загрузки тела) и заполнение строк Redirects и Content-Type. Возвращает false при ошибке.
         private async Task<bool> FillHttpAsync(string url, int myId, CancellationToken token,
-                                               CheckItem redirects, CheckItem contentType)
+                                               CheckItem redirects, CheckItem contentType,
+                                               List<CheckItem> offlineItems)
         {
             try
             {
@@ -477,30 +478,21 @@ namespace Project_check_URL.View
 
                 if (myId != _checkId) return true;   // устаревший результат, отбрасываем
 
-                // Redirects: сохраняем прежнее отображение (код статуса). Если корректный ответ
-                // не получен, сообщаем об ошибке вместо "0 / Safe".
+                // Офлайн-находки по адресам редиректа вливаются в строки Offline (худший уровень по цепочке)
+                CheckDetails.MergeRedirectHops(offlineItems, p);
 
-                if (!string.IsNullOrEmpty(p.Error))
-                {
-                    redirects.Finding = p.Error;
-                }
-                else
-                {
-                    redirects.Finding = $"{(int)p.StatusCode} - {p.ReasonPhrase}";
-                }
-
-                // Phân loại cả trường hợp redirect bị chặn.
+                // Redirects: явно показываем, был ли редирект и куда он привёл
+                redirects.Finding = CheckDetails.RedirectsFinding(p);
                 redirects.Level = CheckDetails.RedirectsLevel(p);
                 redirects.Details = CheckDetails.ForRedirects(p);
 
-                // Redirect tới IP nội bộ: hiển thị Danger và cập nhật kết luận NGAY,
-                // không chờ VirusTotal quét xong.
+                // Цепочка остановлена на шаге редиректа: показываем Danger и обновляем вывод СРАЗУ,
+                // не дожидаясь VirusTotal.
                 if (redirects.Level == "Danger")
                 {
-                    int open = p.Error != null ? p.Error.LastIndexOf('(') : -1;
-                    string ip = open >= 0 ? p.Error.Substring(open).Trim('(', ')', ' ') : p.FinalUrl;
-                    redirects.Finding = "Redirects to a local/private address (" + ip + ") - blocked";
-                    StatusText.Text = "Blocked: this link redirects to a local/private address (" + ip + ").";
+                    StatusText.Text = p.BlockKind == "non-public"
+                        ? "Blocked: this link redirects to a local/private address (" + p.BlockDetail + ")."
+                        : "Blocked: this link redirects to a dangerous address (" + p.BlockDetail + ").";
                     if (_lastItems != null) UpdateVerdict(_lastItems);
                 }
 

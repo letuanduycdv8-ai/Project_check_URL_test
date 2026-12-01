@@ -661,26 +661,17 @@ namespace Project_check_URL.View
             if (p == null)
                 return "Warning";
 
-            // Chỉ Danger khi chương trình chặn tại một bước redirect,
-            // không phải khi URL ban đầu vốn đã là địa chỉ nội bộ.
-            bool isRedirectBlocked =
-                p.RedirectChain != null &&
-                p.RedirectChain.Count > 1 &&
-                !string.IsNullOrEmpty(p.Error) &&
-                (
-                    p.Error.StartsWith(
-                        "Blocked: host is a non-public address",
-                        StringComparison.OrdinalIgnoreCase)
-                    ||
-                    p.Error.StartsWith(
-                        "Blocked: host resolves to a non-public address",
-                        StringComparison.OrdinalIgnoreCase)
-                );
-
-            if (isRedirectBlocked)
+            // Danger только когда программа остановила цепочку на шаге редиректа
+            // (локальный/внутренний адрес или Danger при офлайн-проверке адреса),
+            // а не когда введённая ссылка сама была внутренним адресом.
+            if (!string.IsNullOrEmpty(p.BlockKind)
+                && p.RedirectChain != null
+                && p.RedirectChain.Count > 1)
+            {
                 return "Danger";
+            }
 
-            // Các lỗi HTTP/kết nối thông thường vẫn là Warning.
+            // Обычные ошибки HTTP/соединения остаются Warning.
             if (!string.IsNullOrEmpty(p.Error)
                 || p.StatusCode < 200
                 || p.StatusCode >= 400)
@@ -696,29 +687,23 @@ namespace Project_check_URL.View
                 Uri previous;
                 Uri next;
 
-                if (!Uri.TryCreate(p.RedirectChain[i - 1],
-                        UriKind.Absolute, out previous)
-                    || !Uri.TryCreate(p.RedirectChain[i],
-                        UriKind.Absolute, out next))
+                if (!Uri.TryCreate(p.RedirectChain[i - 1], UriKind.Absolute, out previous)
+                    || !Uri.TryCreate(p.RedirectChain[i], UriKind.Absolute, out next))
                 {
                     return "Warning";
                 }
 
-                // HTTPS chuyển xuống HTTP.
+                // HTTPS -> HTTP.
                 if (previous.Scheme == Uri.UriSchemeHttps
                     && next.Scheme == Uri.UriSchemeHttp)
                 {
                     return "Warning";
                 }
 
-                // Chuyển sang hostname khác.
-                if (!string.Equals(
-                    previous.IdnHost,
-                    next.IdnHost,
-                    StringComparison.OrdinalIgnoreCase))
-                {
+                // Переход на другой сайт. example.com -> www.example.com или другой поддомен
+                // того же зарегистрированного домена предупреждением не считается.
+                if (!DomainUtil.SameSite(previous.IdnHost, next.IdnHost))
                     return "Warning";
-                }
             }
 
             return p.StatusCode >= 200 && p.StatusCode < 300
@@ -726,7 +711,94 @@ namespace Project_check_URL.View
                 : "Warning";
         }
 
+        // Текст строки Redirects на HomeView. Критерий остаётся "Redirects" (по нему считается вердикт),
+        // а в Finding явно указано, был ли редирект и куда он привёл.
+        public static string RedirectsFinding(HttpProbeResult p)
+        {
+            int redirects = p.RedirectChain == null ? 0 : Math.Max(0, p.RedirectChain.Count - 1);
+            string status = p.StatusCode > 0
+                ? p.StatusCode + (string.IsNullOrEmpty(p.ReasonPhrase) ? "" : " - " + p.ReasonPhrase)
+                : null;
 
+            if (redirects > 0 && p.BlockKind == "non-public")
+                return "Has redirect - blocked: local/private address (" + p.BlockDetail + ")";
+
+            if (redirects > 0 && p.BlockKind == "offline")
+                return "Has redirect - blocked: dangerous target " + p.BlockDetail;
+
+            if (redirects == 0)
+            {
+                if (!string.IsNullOrEmpty(p.Error)) return p.Error;
+                return "No redirect" + (status != null ? " (" + status + ")" : "");
+            }
+
+            string text = "Has redirect (" + redirects + ") \u2192 " + ShortUrl(p.FinalUrl);
+            if (!string.IsNullOrEmpty(p.Error)) return text + " - " + p.Error;
+            return text + (status != null ? " (" + status + ")" : "");
+        }
+
+        // Короткая форма URL для таблицы: сначала хост (в punycode, чтобы подмена символами была видна),
+        // путь обрезается, query не показывается (в ней бывают токены). Полный URL виден в Detail.
+        private static string ShortUrl(string url)
+        {
+            const int max = 60;
+            if (string.IsNullOrEmpty(url)) return "";
+
+            Uri u;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out u))
+                return url.Length > max ? url.Substring(0, max) + "..." : url;
+
+            string text = (u.Scheme == Uri.UriSchemeHttps ? "" : u.Scheme + "://") + u.IdnHost;
+            if (u.AbsolutePath != "/") text += u.AbsolutePath;
+            if (!string.IsNullOrEmpty(u.Query)) text += "?...";
+            return text.Length > max ? text.Substring(0, max) + "..." : text;
+        }
+
+        // Сводит офлайн-находки по адресам редиректа в строки Offline: уровень строки становится худшим
+        // по всей цепочке, подробности каждого шага дописываются в Details строки.
+        // Критерий без своей строки (например, "IP address" для ссылки с доменным именем) относится к строке Domain.
+        internal static void MergeRedirectHops(List<CheckItem> offlineItems, HttpProbeResult p)
+        {
+            if (offlineItems == null || p == null || p.HopChecks == null) return;
+
+            foreach (HopOffline hop in p.HopChecks)
+            {
+                foreach (CheckFinding f in hop.Findings)
+                {
+                    if (f.Level == "Safe") continue;
+
+                    // Уровень Domain для адреса выводится из его же проверок домена (Punycode, Mixed, Brand, IP),
+                    // они попадают в свои строки; повторять их здесь не нужно.
+                    if (f.Criterion == "Domain"
+                        && hop.Findings.Any(x => x.Criterion != "Protocol" && x.Criterion != "Domain" && x.Level != "Safe"))
+                        continue;
+
+                    CheckItem row = offlineItems.FirstOrDefault(i => i.Criterion == f.Criterion)
+                                    ?? offlineItems.FirstOrDefault(i => i.Criterion == "Domain");
+                    if (row == null) continue;
+
+                    string label = f.Criterion == row.Criterion ? "" : f.Criterion + ": ";
+
+                    var details = new List<DetailLine>(row.Details ?? new List<DetailLine>());
+                    if (!details.Any(d => d.Label == "Redirect targets"))
+                        details.Add(Heading("Redirect targets"));
+                    details.Add(new DetailLine("Step " + hop.Step + " (" + hop.Host + ")",
+                        f.Level + " - " + label + f.Finding));
+                    row.Details = details;
+
+                    if (LevelRank(f.Level) > LevelRank(row.Level))
+                    {
+                        row.Level = f.Level;
+                        row.Finding = "Redirect step " + hop.Step + " (" + hop.Host + "): " + label + f.Finding;
+                    }
+                }
+            }
+        }
+
+        private static int LevelRank(string level)
+        {
+            return level == "Danger" ? 2 : level == "Warning" ? 1 : 0;
+        }
 
         public static List<DetailLine> ForRedirects(HttpProbeResult p)
         {
@@ -738,12 +810,16 @@ namespace Project_check_URL.View
                 : "No response"));
             d.Add(new DetailLine("Redirects followed",
                    Math.Max(0, p.RedirectChain.Count - 1) + "  (limit 5)"));
-            d.Add(new DetailLine("Note",
-                "A change of host or HTTPS-to-HTTP downgrade is treated as a warning."));
             d.Add(new DetailLine("Redirect security assessment",
                 RedirectsLevel(p)));
             d.Add(new DetailLine("Redirect assessment note",
-                "A hostname change or HTTPS-to-HTTP downgrade is treated as a warning."));
+                "Each redirect target gets the same offline checks as the entered link. "
+                + "A Danger result stops the chain before that address is contacted; warnings are recorded and the chain continues. "
+                + "A move to a different site or an HTTPS-to-HTTP downgrade is also a warning."));
+            if (p.BlockKind != null)
+                d.Add(new DetailLine("Stopped at", p.BlockKind == "non-public"
+                    ? "Local/private address (" + p.BlockDetail + ")"
+                    : "Failed offline check: " + p.BlockDetail));
             if (p.Error != null)
                 d.Add(new DetailLine("Error", p.Error));
             d.Add(new DetailLine("Checked at", Utc(p.ProbedAt)));
@@ -752,6 +828,18 @@ namespace Project_check_URL.View
             {
                 d.Add(Heading("Step " + (i + 1)));
                 d.Add(new DetailLine("URL", p.RedirectChain[i]));
+
+                if (i == 0)
+                {
+                    d.Add(new DetailLine("Offline check", "See the Offline rows of the result table"));
+                }
+                else
+                {
+                    HopOffline off = p.HopChecks == null ? null : p.HopChecks.FirstOrDefault(h => h.Step == i + 1);
+                    if (off != null)
+                        foreach (CheckFinding f in off.Findings)
+                            d.Add(new DetailLine("Offline: " + f.Criterion, f.Level + " - " + f.Finding));
+                }
 
                 if (i >= p.Hops.Count)
                 {

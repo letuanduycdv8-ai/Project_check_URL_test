@@ -11,6 +11,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Project_check_URL.View;
 
 namespace Project_check_URL
 {
@@ -25,6 +26,9 @@ namespace Project_check_URL
         public Dictionary<string, string> Headers { get; set; }
         public List<string> RedirectChain { get; set; }
         public List<HttpHop> Hops { get; set; }        // детали каждого шага, где был получен ответ
+        public List<HopOffline> HopChecks { get; set; } // офлайн-проверка каждого адреса-перенаправления (введённая ссылка проверяется в HomeView)
+        public string BlockKind { get; set; }          // null | "non-public" | "offline": почему цепочка остановлена на шаге редиректа
+        public string BlockDetail { get; set; }        // "non-public": IP-адрес; "offline": хост и критерий (например, "evil.com (Brand impersonation)")
         public string Error { get; set; }
         public DateTime ProbedAt { get; set; }         // время UTC начала проверки
 
@@ -33,6 +37,29 @@ namespace Project_check_URL
             Headers = new Dictionary<string, string>();
             RedirectChain = new List<string>();
             Hops = new List<HttpHop>();
+            HopChecks = new List<HopOffline>();
+        }
+    }
+
+    // Результат офлайн-проверки одного адреса в цепочке редиректов
+    internal class HopOffline
+    {
+        public int Step { get; set; }                  // номер шага, как в окне Detail ("Step N"): 1 = введённая ссылка, 2 = первый редирект...
+        public string Url { get; set; }
+        public string Host { get; set; }
+        public List<CheckFinding> Findings { get; set; }
+        public string Level { get; set; }              // худший уровень среди Findings
+
+        // Первая находка худшего уровня (null, если всё Safe)
+        public CheckFinding WorstFinding()
+        {
+            CheckFinding warning = null;
+            foreach (CheckFinding f in Findings)
+            {
+                if (f.Level == "Danger") return f;
+                if (f.Level == "Warning" && warning == null) warning = f;
+            }
+            return warning;
         }
     }
 
@@ -131,8 +158,37 @@ namespace Project_check_URL
                         result.RedirectChain.Add(current.AbsoluteUri);
                         result.FinalUrl = current.AbsoluteUri;
 
+                        // Офлайн-проверка адреса-перенаправления до подключения к нему.
+                        // Введённая ссылка (hop == 0) уже проверена в HomeView.
+                        HopOffline offline = null;
+                        if (hop > 0)
+                        {
+                            offline = CheckHop(hop + 1, current);
+                            result.HopChecks.Add(offline);
+                        }
+
                         string blocked = PreCheckTarget(current);
-                        if (blocked != null) { result.Error = blocked; return result; }
+                        if (blocked != null)
+                        {
+                            result.Error = blocked;
+                            if (hop > 0 && blocked.StartsWith("Blocked:", StringComparison.Ordinal))
+                            {
+                                result.BlockKind = "non-public";
+                                result.BlockDetail = LastParenthesized(blocked) ?? current.Host;
+                            }
+                            return result;
+                        }
+
+                        // Danger при офлайн-проверке: дальше не идём и к этому адресу не подключаемся.
+                        // Warning только записывается (см. HopChecks), цепочка продолжается.
+                        if (offline != null && offline.Level == "Danger")
+                        {
+                            CheckFinding bad = offline.WorstFinding();
+                            result.BlockKind = "offline";
+                            result.BlockDetail = current.Host + " (" + bad.Criterion + ")";
+                            result.Error = "Blocked: redirect target failed the offline check (" + bad.Criterion + ")";
+                            return result;
+                        }
 
                         // 1) Разрешение DNS РОВНО ОДИН РАЗ
                         IPAddress[] ips;
@@ -157,6 +213,11 @@ namespace Project_check_URL
                             if (!IsPublicAddress(ip))
                             {
                                 result.Error = "Blocked: host resolves to a non-public address (" + ip + ")";
+                                if (hop > 0)
+                                {
+                                    result.BlockKind = "non-public";
+                                    result.BlockDetail = ip.ToString();
+                                }
                                 return result;
                             }
                         }
@@ -249,6 +310,33 @@ namespace Project_check_URL
             }
 
             return result;
+        }
+
+        // Офлайн-проверка одного адреса цепочки; сбой самой проверки даёт Warning и не прерывает цепочку
+        private static HopOffline CheckHop(int step, Uri uri)
+        {
+            var h = new HopOffline { Step = step, Url = uri.AbsoluteUri, Host = uri.Host };
+            try
+            {
+                h.Findings = Offline_check.CheckUrl(uri);
+            }
+            catch (Exception ex)
+            {
+                h.Findings = new List<CheckFinding>
+                {
+                    new CheckFinding("Domain", "Offline check failed: " + ex.GetType().Name, "Warning")
+                };
+            }
+            h.Level = Offline_check.WorstLevel(h.Findings);
+            return h;
+        }
+
+        // Текст последних круглых скобок: "... address (10.0.0.1)" -> "10.0.0.1"
+        private static string LastParenthesized(string text)
+        {
+            int open = text.LastIndexOf('(');
+            int close = text.LastIndexOf(')');
+            return open >= 0 && close > open ? text.Substring(open + 1, close - open - 1) : null;
         }
 
         // Ранняя проверка scheme и IP-литерала; основная блокировка — проверка IP после разрешения в RunAsync

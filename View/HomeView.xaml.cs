@@ -203,6 +203,8 @@ namespace Project_check_URL.View
 
         private async void CheckButton_Click(object sender, RoutedEventArgs e)
         {
+            System.Diagnostics.Debug.WriteLine(
+                        $"[CHECK] CheckButton_Click called | URL = {LinkTextBox.Text}");
             if (_checking)
             {
                 StatusText.Text = "Checking connection, please wait...";
@@ -351,6 +353,8 @@ namespace Project_check_URL.View
             bool[] ok;
             try
             {
+                System.Diagnostics.Debug.WriteLine(
+                            $"[CHECK] Starting online checks | ID = {myId}");
                 // VirusTotal (медленно, может занимать более минуты) и HTTP-проверка выполняются параллельно:
                 // что завершилось раньше — заполняется раньше, ошибка одного не уничтожает результат другого
                 ok = await Task.WhenAll(
@@ -474,7 +478,13 @@ namespace Project_check_URL.View
         {
             try
             {
+                System.Diagnostics.Debug.WriteLine(
+                     $"[HTTP] Calling ClientMng.RunAsync | URL = {url}");
+
                 HttpProbeResult p = await ClientMng.RunAsync(url, token);
+
+                System.Diagnostics.Debug.WriteLine(
+                    $"[HTTP] RunAsync completed | URL = {url} | Result = {p}");
 
                 if (myId != _checkId) return true;   // устаревший результат, отбрасываем
 

@@ -440,7 +440,7 @@
                         <MenuItem Header="_Export report" Click="Export_Click"/>
                         <MenuItem Header="Clear" Click="ClearButton_Click"/>
                         <Separator/>
-                        <MenuItem Header="_Sign out"/>
+                        <MenuItem Header="_Sign out" Click="Sign_out"/>
                     </MenuItem>
 
                     <MenuItem Header="_View">

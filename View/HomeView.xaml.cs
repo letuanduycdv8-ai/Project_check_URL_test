@@ -675,6 +675,10 @@ namespace Project_check_URL.View
                 MessageBoxImage.Information
                 );
         }
+        private void Sign_out(object sender, RoutedEventArgs e)
+        {
+
+        }
         private void Tool_Enter(object sender, MouseEventArgs e)
         {
             var item = sender as FrameworkElement;
